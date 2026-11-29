@@ -23,7 +23,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.1"
+VERSION = "1.2"
 GRACENOTE = "https://tvlistings.gracenote.com/"
 # tmsimg.com, the host zap2xml uses, fails certificate checks (zap2xml turns
 # them off). Kodi checks them, so it can't show those images. zpmc serves the
@@ -105,7 +105,9 @@ def write_gz(path, text):
 # ---------------------------------------------------------------- tuner
 
 def broadcast_discover():
-    """HDHomeRun discovery on UDP 65001: ask for any tuner, any ID."""
+    """HDHomeRun discovery on UDP 65001: ask for any tuner, any ID, and return the base URL of
+    every one that answers. GT Media tuners answer too, with their own port (the X1 app can't use
+    port 80), so the base URL comes from the reply (tag 0x2A) when it has one."""
     payload = bytes([0x01, 4, 0, 0, 0, 1, 0x02, 4, 0xFF, 0xFF, 0xFF, 0xFF])
     packet = struct.pack(">HH", 2, len(payload)) + payload
     packet += struct.pack("<I", zlib.crc32(packet) & 0xFFFFFFFF)
@@ -115,34 +117,95 @@ def broadcast_discover():
         local = sorted({a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)})
     except OSError:
         local = []
+    found = []
     for _ in range(2):
         for addr in local or ["0.0.0.0"]:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                s.settimeout(0.5)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.settimeout(0.5)
                 try:
-                    s.bind((addr, 0))
-                    s.sendto(packet, ("255.255.255.255", 65001))
-                    data, (ip, _) = s.recvfrom(2048)
+                    sock.bind((addr, 0))
+                    sock.sendto(packet, ("255.255.255.255", 65001))
                 except OSError:
                     continue
-                if len(data) > 4 and struct.unpack(">H", data[:2])[0] == 3:
-                    return ip
-    return None
+                while True:
+                    try:
+                        data, (ip, _) = sock.recvfrom(2048)
+                    except OSError:
+                        break
+                    if len(data) < 8 or struct.unpack(">H", data[:2])[0] != 3:
+                        continue
+                    base = "http://" + ip
+                    end = min(len(data) - 4, 4 + struct.unpack(">H", data[2:4])[0])
+                    at = 4
+                    while at + 2 <= end:
+                        tag, length, value = data[at], data[at + 1], at + 2
+                        if length & 0x80:
+                            if at + 3 > end:
+                                break
+                            length = (length & 0x7F) | (data[at + 2] << 7)
+                            value += 1
+                        if value + length > end:
+                            break
+                        if tag == 0x2A and length > 7:
+                            base = data[value:value + length].decode("ascii", "replace").rstrip("/")
+                        at = value + length
+                    if base not in found:
+                        found.append(base)
+    return found
 
 
-def discover_tuner(net, address):
-    if address:
-        return f"http://{address}"
-    # Broadcast first; SiliconDust's cloud list is the fallback for networks
-    # where broadcasts don't reach the tuner.
-    ip = broadcast_discover()
-    if ip:
-        return "http://" + ip
-    for dev in net.json("https://api.hdhomerun.com/discover") or []:
-        if dev.get("DeviceID") and dev.get("LocalIP"):
-            return "http://" + dev["LocalIP"]
-    sys.exit("No HDHomeRun tuner found. Give its address with --tuner.")
+def fetch_device(net, base):
+    """The tuner's discover.json, or None. One quiet try: this asks whether a tuner is there at all
+    (a GT Media tuner on the X1 refuses port 80, for one), so failing isn't an error."""
+    try:
+        req = urllib.request.Request(base + "/discover.json", headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            disc = json.loads(r.read().decode("utf-8"))
+        net.requests += 1
+    except (OSError, ValueError):
+        return None
+    if not isinstance(disc, dict) or not disc.get("DeviceID"):
+        return None
+    return {"base": disc.get("BaseURL", base).rstrip("/"), "id": disc["DeviceID"],
+            "model": disc.get("ModelNumber", ""), "name": disc.get("FriendlyName", ""),
+            "auth": disc.get("DeviceAuth", ""), "lineup": disc.get("LineupURL", "")}
+
+
+def is_gtmedia(tuner):
+    """GT Media Tuner (the HDTV Mate stick's service, or the X1 app). Not a SiliconDust device:
+    it has no SiliconDust guide, and it receives ATSC 3.0 only."""
+    return tuner["model"].startswith("GTMEDIA")
+
+
+def find_tuners(net, addresses):
+    """Every tuner: the given addresses (an address with no port tries 80, then GT Media Tuner's
+    5004), and whatever answers discovery. HDHomeRuns come first."""
+    tuners, seen = [], set()
+
+    def add(t):
+        if t and t["id"] not in seen:
+            seen.add(t["id"])
+            tuners.append(t)
+
+    for a in addresses:
+        a = a if a.startswith("http") else "http://" + a
+        t = fetch_device(net, a)
+        if not t and ":" not in a.split("//", 1)[1]:
+            t = fetch_device(net, a + ":5004")
+        if not t:
+            log(f"No tuner answered at {a}")
+        add(t)
+    if not addresses:
+        for base in broadcast_discover():
+            add(fetch_device(net, base))
+        # SiliconDust's cloud list is the fallback for networks where broadcasts don't reach the tuner.
+        if not any(not is_gtmedia(t) for t in tuners):
+            for dev in net.json("https://api.hdhomerun.com/discover", ok_missing=True) or []:
+                if dev.get("DeviceID") and dev.get("LocalIP") and dev["DeviceID"] not in seen:
+                    add(fetch_device(net, "http://" + dev["LocalIP"]))
+    tuners.sort(key=is_gtmedia)
+    return tuners
 
 
 def station_id(url):
@@ -154,24 +217,28 @@ def number_key(num):
     return [int(p) if p.isdigit() else 0 for p in re.split(r"[.\-]", num)]
 
 
-def read_tuner(net, base, days):
-    disc = net.json(base + "/discover.json")
-    if not disc:
-        sys.exit(f"Can't reach the tuner at {base}.")
-    auth = disc.get("DeviceAuth", "")
-    lineup = net.json(base + "/lineup.json") or []
-    channels = {}
+def read_tuner(net, tuner, days, channels=None):
+    """Adds the tuner's channels (and, for an HDHomeRun, its guide) to channels. A channel number
+    another tuner already listed keeps that tuner's entry."""
+    channels = {} if channels is None else channels
+    base = tuner["base"]
+    lineup = net.json(tuner["lineup"] or base + "/lineup.json") or []
+    added = 0
     for item in lineup:
         num = item.get("GuideNumber")
-        if num:
+        if num and num not in channels:
             channels[num] = {"number": num, "name": item.get("GuideName", ""),
-                             "icon": None, "station": None, "events": [],
-                             "url": item.get("URL"), "drm": bool(item.get("DRM")),
-                             "atsc3": item.get("AudioCodec") == "AC4" or item.get("VideoCodec") == "HEVC"}
+                             "icon": None, "station": None, "events": [], "aliases": [],
+                             "url": item.get("URL"), "drm": bool(item.get("DRM")), "base": base,
+                             "atsc3": (item.get("AudioCodec") == "AC4" or item.get("VideoCodec") == "HEVC"
+                                       or bool(item.get("ATSC3")))}
+            added += 1
 
-    log(f"Tuner {disc.get('ModelNumber', '')} at {base}: {len(channels)} channels")
+    log(f"Tuner {tuner['model']} at {base}: {len(lineup)} channels ({added} new)")
+    auth = "" if is_gtmedia(tuner) else tuner["auth"]
     if not auth:
-        log("  the tuner gave no DeviceAuth, so there is no tuner guide")
+        if not is_gtmedia(tuner):
+            log("  the tuner gave no DeviceAuth, so there is no tuner guide")
         return channels
 
     start = int(time.time())
@@ -228,7 +295,7 @@ def major(num):
     return num.split(".")[0].split("-")[0]
 
 
-def probe(base, c):
+def probe(c):
     """Tune one channel for a few seconds and read the tuner's status.
     None means it couldn't be tested (every tuner busy, or DRM)."""
     url = c["url"] + ("&" if "?" in c["url"] else "?") + "duration=10"
@@ -249,7 +316,7 @@ def probe(base, c):
                     break
                 got += len(b)
             if got:
-                with urllib.request.urlopen(base + "/status.json", timeout=5) as s:
+                with urllib.request.urlopen(c["base"] + "/status.json", timeout=5) as s:
                     for t in json.load(s):
                         if t.get("VctNumber") == c["number"]:
                             status = t
@@ -262,7 +329,7 @@ def probe(base, c):
             "symbols": status.get("SymbolQualityPercent", 0)}
 
 
-def check_signal(base, channels, cache, min_quality, min_good, test_atsc3):
+def check_signal(channels, cache, min_quality, min_good, test_atsc3):
     """Tune each station once, remember the results, and return the channel
     numbers to leave out: stations that came in well in fewer than min_good
     percent of the remembered probes. ATSC 3.0 stations are kept untested
@@ -293,7 +360,7 @@ def check_signal(base, channels, cache, min_quality, min_good, test_atsc3):
         if not test:
             log(f"  {m:>4} {cs[0]['name']:<10} can't be tested (DRM), kept")
             continue
-        p = probe(base, test)
+        p = probe(test)
         if p is None:
             note = "no free tuner, "
         else:
@@ -494,6 +561,12 @@ def merge(channels, stations, use_tuner, use_gracenote):
         g = same[0] if len(same) == 1 else None
         if not g and c["station"] and usable(by_station.get(c["station"])):
             g = by_station[c["station"]]
+        if not g and c.get("atsc3"):
+            # An ATSC 3.0 simulcast numbered 100 up (108.1) with no station ID to go by, as from
+            # a GT Media tuner: Gracenote lists it under the ATSC 1.0 number (8.1).
+            simulcast = atsc1_number(c["number"])
+            same = [s for s in by_number.get(simulcast, []) if usable(s)] if simulcast else []
+            g = same[0] if len(same) == 1 else None
         if c["number"] in use_tuner:
             g = None
         elif g and c["number"] not in use_gracenote and not agrees(g, c["events"]):
@@ -520,6 +593,41 @@ def merge(channels, stations, use_tuner, use_gracenote):
             stats["tuner"] += 1
         c["events"] = sorted(events, key=lambda e: e["start"])
     return stats
+
+
+def atsc1_number(num):
+    """108.1 gives 8.1; numbers under 100 give None."""
+    m = re.match(r"^(\d+)\.(\d+)$", num)
+    if not m or int(m.group(1)) < 100:
+        return None
+    return f"{int(m.group(1)) - 100}.{m.group(2)}"
+
+
+def gracenote_channels(stations, tuners_channels):
+    """The channel list when there's no HDHomeRun: Gracenote's own lineup. A GT Media tuner's
+    ATSC 3.0 numbers (108.1) become extra names on the matching Gracenote channel (8.1), so
+    Kodi and other XMLTV readers find them."""
+    channels = {}
+    for st in sorted(stations.values(), key=lambda st: number_key(st["number"] or "0")):
+        num = st["number"]
+        if not num:
+            continue
+        if num in channels:
+            log(f"  Gracenote lists {num} twice ({channels[num]['name']} and {st['callsign']}); using the first")
+            continue
+        channels[num] = {"number": num, "name": st["callsign"], "icon": None, "station": st["station"],
+                         "events": [], "aliases": [], "url": None, "drm": False, "atsc3": False,
+                         "base": None}
+    for num in sorted(tuners_channels, key=number_key):
+        c = tuners_channels[num]
+        if c["drm"]:
+            continue
+        target = num if num in channels else atsc1_number(num)
+        if target in channels and target != num:
+            channels[target]["aliases"].append(f"{num} {c['name']}".strip())
+        elif target not in channels:
+            log(f"  {num} {c['name']} on the tuner isn't in the Gracenote lineup")
+    return channels
 
 
 def simple(title):
@@ -639,13 +747,13 @@ def sub(parent, tag, text=None, **attrs):
     return el
 
 
-def write_xmltv(path, channels, images, mark):
-    tv = ET.Element("tv", {"source-info-name": "Gracenote and HDHomeRun",
+def write_xmltv(path, channels, images, mark, source="Gracenote and HDHomeRun"):
+    tv = ET.Element("tv", {"source-info-name": source,
                            "generator-info-name": f"OneGuide {VERSION}"})
     ordered = sorted(channels.values(), key=lambda c: number_key(c["number"]))
     for c in ordered:
         ch = sub(tv, "channel", id=c["number"])
-        names = [f"{c['number']} {c['name']}", c["number"], c["name"]]
+        names = [f"{c['number']} {c['name']}", c["number"], c["name"]] + c.get("aliases", [])
         if c.get("callsign") and c["callsign"] != c["name"]:
             names.append(c["callsign"])
         for n in dict.fromkeys(n for n in names if n.strip()):
@@ -723,7 +831,7 @@ def write_xmltv(path, channels, images, mark):
 
 def main():
     global quiet, image_width
-    ap =argparse.ArgumentParser(description="One XMLTV guide from Gracenote and an HDHomeRun tuner.")
+    ap = argparse.ArgumentParser(description="One XMLTV guide from Gracenote and your tuners (HDHomeRun, GT Media).")
     ap.add_argument("-u", "--user", default=os.environ.get("ONEGUIDE_USER"),
                     help="Gracenote (tvlistings.gracenote.com) user name, or set ONEGUIDE_USER")
     ap.add_argument("-p", "--password", default=os.environ.get("ONEGUIDE_PASSWORD"),
@@ -731,7 +839,9 @@ def main():
     ap.add_argument("-d", "--days", type=int, default=5, help="days of Gracenote listings (default 5)")
     ap.add_argument("--tuner-days", type=int, default=3,
                     help="days to ask the tuner's guide for; it stops at what SiliconDust has (default 3)")
-    ap.add_argument("-t", "--tuner", help="tuner IP address (default: find it automatically)")
+    ap.add_argument("-t", "--tuner", default="",
+                    help="tuner addresses, separated by commas, such as 192.168.1.50 or "
+                         "192.168.1.60:5004 (default: find them automatically)")
     ap.add_argument("-o", "--output", default="xmltv.xml", help="output file (default xmltv.xml)")
     ap.add_argument("-c", "--cache", default="cache", help="cache folder (default cache)")
     ap.add_argument("-D", "--details", action="store_true",
@@ -781,12 +891,25 @@ def main():
     def listed(num, names):
         return num in names or major(num) in names
 
-    base = discover_tuner(net, args.tuner)
-    channels = read_tuner(net, base, args.tuner_days)
+    tuners = find_tuners(net, sorted(channel_list(args.tuner), key=args.tuner.find))
+    hdhomeruns = [t for t in tuners if not is_gtmedia(t)]
+    for t in tuners:
+        log(f"Found {t['name'] or t['model']} {t['id']} at {t['base']}")
+    tuner_channels = {}
+    for t in tuners:
+        read_tuner(net, t, args.tuner_days, tuner_channels)
+    # Without an HDHomeRun, the channel list comes from Gracenote (see below).
+    channels = tuner_channels if hdhomeruns else {}
+    if not hdhomeruns:
+        if args.no_gracenote:
+            sys.exit("No HDHomeRun tuner found, and --no-gracenote leaves nothing to build the guide from.")
+        log("No HDHomeRun tuner found: the guide comes from Gracenote alone"
+            + (", with the GT Media tuner's channel numbers added" if tuners else ""))
     drop = {n for n in channels if listed(n, channel_list(args.drop))}
-    if args.signal:
-        drop |= check_signal(base, channels, args.cache, args.min_quality, args.min_good,
-                             args.signal_atsc3)
+    if args.signal and hdhomeruns:
+        drop |= check_signal(channels, args.cache, args.min_quality, args.min_good, args.signal_atsc3)
+    elif args.signal:
+        log("Signal check skipped: it needs an HDHomeRun's channel list")
     drop = {n for n in drop if not listed(n, channel_list(args.keep))}
     for n in drop:
         del channels[n]
@@ -799,6 +922,12 @@ def main():
             sys.exit("Give the Gracenote user name and password with -u and -p, or use --no-gracenote.")
         gn = Gracenote(net, args.user, args.password, args.cache)
         stations = gn.grid(args.days, not args.all)
+        if not hdhomeruns:
+            channels = gracenote_channels(stations, tuner_channels)
+            drop = {n for n in channels if listed(n, channel_list(args.drop))
+                    and not listed(n, channel_list(args.keep))}
+            for n in drop:
+                del channels[n]
         if args.details:
             needed = {}
             for s in stations.values():
@@ -823,7 +952,8 @@ def main():
     if args.image_dir:
         log(f"Images: {len(images.done) - images.failed} in {args.image_dir} "
             f"({images.fetched} new, {images.failed} couldn't be downloaded)")
-    n_ch, n_prog = write_xmltv(args.output, channels, images, args.mark.lower())
+    n_ch, n_prog = write_xmltv(args.output, channels, images, args.mark.lower(),
+                               "Gracenote and HDHomeRun" if hdhomeruns else "Gracenote")
     purge(args.cache, args.days)
     log(f"Wrote {args.output}: {n_ch} channels, {n_prog} programs, "
         f"{net.requests} requests, {time.time() - began:.0f} s")

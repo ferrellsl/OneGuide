@@ -1,6 +1,6 @@
 # OneGuide
 
-OneGuide builds one XMLTV EPG guide file from Gracenote and a HDHomeRun tuner. It combines two sources:
+OneGuide builds one XMLTV EPG guide file from Gracenote and your tuners. It combines two sources:
 
 - **Gracenote** (tvlistings.gracenote.com): 5 or more days of listings with descriptions, cast, crew,
   genres and images, but it can miss low-power stations and some ATSC 3.0 channels.
@@ -13,6 +13,13 @@ the channels Gracenote doesn't. The result is one file that needs no merging. It
 Jellyfin, Plex, Channels DVR and anything else that reads XMLTV.
 
 OneGuide replaces the usual mix of zap2xml, an HDHomeRun guide grabber and a merge step.
+
+**No HDHomeRun? (new in 1.2)** OneGuide then builds the guide from Gracenote alone, from your
+Gracenote lineup. That's the case with no tuner on the network, or only a GTMEDIA ATSC 3.0 tuner (the
+HDTV Converter X1 or the HDTV Mate stick, through GT Media Tuner). A GT Media tuner's channel numbers
+(108.1) are added as extra names on the matching Gracenote channels (8.1), so Kodi and other programs
+find them. GT Media tuners have no SiliconDust guide, so it isn't asked for. See
+[Without an HDHomeRun](#without-an-hdhomerun).
 
 ## Before you start: set up a free Gracenote account
 
@@ -97,7 +104,7 @@ On Linux, use cron, for example:
 |---|---|
 | `-u`, `-p` | Gracenote email address and password. Or set `ONEGUIDE_USER` and `ONEGUIDE_PASSWORD`. |
 | `-d DAYS` | Days of Gracenote listings. Default 5. |
-| `-t ADDRESS` | The tuner's IP address. Only needed if it isn't found automatically, for example on another subnet. |
+| `-t ADDRESSES` | Tuner addresses, separated by commas. Only needed for tuners that aren't found automatically, for example on another subnet. An address with no port tries port 80, then 5004 (GT Media Tuner's port). With `-t`, only the tuners given are used. |
 | `-o FILE` | Output file. Default `xmltv.xml`. |
 | `-D` | Add cast, crew, genres and series images. |
 | `-I FOLDER` | Download all images to this folder and use them in the guide. |
@@ -135,6 +142,27 @@ Channels come from your tuner's lineup, and each one is written with its channel
 
 Channels that Gracenote lists but your tuner doesn't receive are left out.
 
+With more than one tuner, OneGuide uses the channels of all of them; a channel number two tuners share
+is listed once. An ATSC 3.0 channel with no station ID to match (from a GT Media tuner, say) also
+matches Gracenote's ATSC 1.0 number: 108.1 gets 8.1's listings, when the titles agree.
+
+## Without an HDHomeRun
+
+When no HDHomeRun is found, OneGuide doesn't stop. The guide comes from Gracenote alone:
+
+- **The channels are your Gracenote lineup:** your favorites, or every channel with `-a`, numbered as
+  Gracenote numbers them. Set the lineup (ZIP code and provider) at tvlistings.gracenote.com as
+  described in [Before you start](#before-you-start-set-up-a-free-gracenote-account).
+- **A GT Media tuner on the network adds its channel numbers.** Its ATSC 3.0 channels (103.1, 108.1)
+  become extra names on Gracenote's matching channels (3.1, 8.1), so Kodi, NextPVR and others match
+  them. A GT Media channel Gracenote doesn't carry is named in OneGuide's output and left out.
+- **`--signal` is skipped,** since it tests an HDHomeRun's channels. Use `--drop` to leave out
+  channels you can't receive.
+- **`--no-gracenote` can't be used,** since there's no tuner guide to use instead.
+
+When Gracenote lists two stations under one channel number (low-power stations in different areas, for
+example), OneGuide keeps the first and says so.
+
 ## Leaving out weak stations
 
 A channel scan keeps every station the tuner caught at that moment, including distant low-power
@@ -162,8 +190,8 @@ The program is in `dist`.
 ## Notes
 
 - Gracenote's listings are for personal use. Don't redistribute the files OneGuide makes.
-- OneGuide asks your tuner for its guide the same way the HDHomeRun app does. It needs no SiliconDust
-  DVR subscription.
+- OneGuide asks an HDHomeRun for its guide the same way the HDHomeRun app does. It needs no
+  SiliconDust DVR subscription.
 - Gracenote slows down clients that make many requests quickly. If you see "server busy, waiting",
   OneGuide is backing off and will carry on.
 
@@ -171,5 +199,5 @@ The program is in `dist`.
 
 MIT. See [LICENSE](LICENSE).
 
-OneGuide is an independent project. It isn't affiliated with or endorsed by Gracenote, Nielsen or
-SiliconDust. HDHomeRun is a trademark of SiliconDust USA Inc.
+OneGuide is an independent project. It isn't affiliated with or endorsed by Gracenote, Nielsen,
+SiliconDust or GTMEDIA. HDHomeRun is a trademark of SiliconDust USA Inc.

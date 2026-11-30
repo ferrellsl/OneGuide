@@ -21,13 +21,51 @@ HDTV Converter X1 or the HDTV Mate stick, through GT Media Tuner). A GT Media tu
 find them. GT Media tuners have no SiliconDust guide, so it isn't asked for. See
 [Without an HDHomeRun](#without-an-hdhomerun).
 
-**No Gracenote account? (new in 1.3)** Give your ZIP code instead, with `--source tvtv --zip 85208`.
-OneGuide then gets the listings from [TVTV.us](https://tvtv.us), which shows Gracenote's antenna lineup
-for any US ZIP code with no sign-in. Those listings have titles, episode names, times and new/live
-flags, but no descriptions, cast or program images. With an HDHomeRun, the tuner's guide adds
-descriptions for the next day or two. With a Gracenote account, OneGuide also switches to TVTV.us by
-itself on a day Gracenote fails (a changed password, a retired affiliate link, an outage). See
-[Without a Gracenote account](#without-a-gracenote-account).
+**New in 1.3:**
+
+- **An installer** (`OneGuide-1.3-setup.exe`) that asks where the listings come from and where to
+  write the guide, then builds it now and every day at 4 AM. No command line needed. See
+  [Install it](#install-it).
+- **No Gracenote account needed:** give your ZIP code instead and the listings come from
+  [TVTV.us](https://tvtv.us), with no sign-in. They're less complete; see
+  [Gracenote or TVTV.us](#gracenote-or-tvtvus) for what's missing.
+- **With a Gracenote account, TVTV.us steps in by itself** on a day Gracenote fails (a changed
+  password, a retired affiliate link, an outage), so the guide never goes empty.
+
+## Gracenote or TVTV.us
+
+Both show the same listings data (TVTV.us gets its listings from Gracenote), for the same stations,
+with the same channel numbers. The difference is how much of it each gives you:
+
+| | Gracenote | TVTV.us |
+|---|---|---|
+| Account | Free account needed | None, just a ZIP code |
+| Channels | Your Gracenote lineup (antenna, cable or satellite) | The antenna lineup for the ZIP code |
+| Titles, episode names, times | Yes | Yes |
+| New, live, premiere and finale flags | Yes | Yes |
+| Movie year and genre | Yes | Yes |
+| Program descriptions | Yes | **No** (see below) |
+| Season and episode numbers | Yes | **No** (see below) |
+| Original air date of reruns | Yes | **No** |
+| Program and series images | Yes | **No**, only channel logos |
+| Genres beyond movie, news and sports | Yes | **No** |
+| Ratings (TV-PG and so on) | Yes | **No** |
+| Cast, crew and series details (`-D`) | Yes | **No** |
+| Favorite channels only | Yes | **No**, every channel in the lineup |
+| Days of listings | 5 or more (`-d`) | Up to 8 (`-d`) |
+| First run | 10 minutes to an hour with `-D` | About a minute |
+
+**With an HDHomeRun, TVTV.us gets some descriptions back:** wherever the tuner's own guide lists the
+same airing, its description, season and episode numbers and image are used. The tuner's guide
+covers only the next day or two, so later days have titles only.
+
+What the missing parts mean in practice: in Kodi and other guide software, a TVTV.us program shows its
+title, episode name and time, but its information window is mostly empty. Recording works the same.
+Series recordings work too, but without season and episode numbers they can't skip episodes you've
+already recorded as reliably, and the "new episodes only" rule depends on the new flag alone.
+
+Gracenote is the better choice when you can make the free account. TVTV.us is for people who don't
+want an account, or as the automatic backup for Gracenote.
 
 ## Before you start: set up a free Gracenote account
 
@@ -48,7 +86,39 @@ only to find your lineup.
 If you mark channels as favorites on the Gracenote site, OneGuide uses only those channels' Gracenote
 listings. Add `-a` to use all of them.
 
-## Download
+## Install it
+
+The easy way on Windows: download `OneGuide-1.3-setup.exe` from the
+[Releases page](https://github.com/ferrellsl/OneGuide/releases) and run it.
+
+1. **Choose where the listings come from.** Gracenote: enter your Gracenote email address and
+   password (no account yet? Open Gracenote takes you to the sign-up page). Setup checks the login
+   and your lineup before going on.
+
+   ![Choosing Gracenote](docs/setup-gracenote.png)
+
+   TVTV.us: enter your ZIP code. Setup checks that TVTV.us has a lineup for it.
+
+   ![Choosing TVTV.us](docs/setup-tvtv.png)
+
+2. **Choose where the guide goes.** OneGuide writes `xmltv.xml` in this folder. Use a folder on this
+   computer; share it afterwards if other computers need the guide.
+
+   ![Choosing the guide folder](docs/setup-folder.png)
+
+3. **Install.** Setup builds the guide in the background straight away (about a minute with TVTV.us,
+   up to an hour the first time with Gracenote, which fetches every series' details), then every day
+   at 4 AM, even with nobody signed in.
+
+Then point your guide software at the `xmltv.xml` file. The Start menu's OneGuide folder has
+**Update the TV guide now**, the log of the last update and the guide folder. To add options (such as
+`-I` for local images or `--signal`), edit `update-guide.cmd` in the install folder. Running setup
+again keeps your choices; choose the other source there to switch.
+
+A Gracenote login is saved where only Windows itself and administrators can read it. Uninstalling
+removes it and the daily task.
+
+## Download (without the installer)
 
 Download `OneGuide.exe` from the [Releases page](https://github.com/ferrellsl/OneGuide/releases). It's
 one file and needs no installation. It runs on 64-bit Windows 10 and 11.
@@ -146,9 +216,9 @@ OneGuide.exe --source tvtv --zip 85208
 
 TVTV.us shows the same antenna lineup as Gracenote's local broadcast lineup for that ZIP code, and
 the same station IDs and channel numbers, so channels are matched just as they are with Gracenote.
-It's one request per station per day, about 15 seconds for a full lineup. What's missing compared
-with Gracenote: descriptions, cast and crew, ratings, program images, favorites and `-D`. When an
-HDHomeRun's guide lists the same airing, its description is used.
+It's one request per station per day, about 15 seconds for a full lineup. See
+[Gracenote or TVTV.us](#gracenote-or-tvtvus) for what's missing; `-D`, `-a` and `--affiliate` don't
+apply to it.
 
 With `--source auto` (the default), a Gracenote run that can't sign in or gets no listings uses
 TVTV.us instead, with `--zip` or the ZIP code of the Gracenote account from an earlier run.

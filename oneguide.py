@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -23,12 +24,32 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.2"
+VERSION = "1.3"
 GRACENOTE = "https://tvlistings.gracenote.com/"
 # tmsimg.com, the host zap2xml uses, fails certificate checks (zap2xml turns
 # them off). Kodi checks them, so it can't show those images. zpmc serves the
 # same files with a valid certificate.
 ASSETS = "https://zpmc.tmsimg.com/assets/"
+
+
+def tls_context():
+    """Certificates trusted for https: Windows' own list plus Mozilla's (certifi, bundled).
+    A fresh Windows install fetches root certificates only when something asks Windows for
+    one, and browsers never do, so a new PC can lack Gracenote's (Amazon Root CA 1) even
+    though its browser opens the site fine."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except (ImportError, OSError, ssl.SSLError):
+        pass
+    return ctx
+
+
+TLS = tls_context()
+# urlopen() everywhere (images and the rest) uses the same certificates.
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=TLS)))
+
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36")
 GRID_HOURS = 3
@@ -50,9 +71,11 @@ class Http:
         self.retries = retries
         self.pause = pause
         self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            urllib.request.HTTPSHandler(context=TLS))
         self.requests = 0
         self.bytes = 0
+        self.last_error = ""
 
     def fetch(self, url, data=None, headers=None, ok_missing=False):
         body = urllib.parse.urlencode(data).encode() if data is not None else None
@@ -81,6 +104,7 @@ class Http:
                 err = f"HTTP {e.code}"
             except (urllib.error.URLError, socket.timeout, ConnectionError) as e:
                 err = str(getattr(e, "reason", e))
+            self.last_error = err
             log(f"  attempt {attempt} failed: {err}")
             time.sleep(2 + attempt)
         return None
@@ -169,13 +193,50 @@ def fetch_device(net, base):
         return None
     return {"base": disc.get("BaseURL", base).rstrip("/"), "id": disc["DeviceID"],
             "model": disc.get("ModelNumber", ""), "name": disc.get("FriendlyName", ""),
-            "auth": disc.get("DeviceAuth", ""), "lineup": disc.get("LineupURL", "")}
+            "auth": disc.get("DeviceAuth", ""), "lineup": disc.get("LineupURL", ""),
+            # GT Media Tuner bridging an ADTH box says which box (not in a real HDHomeRun)
+            "adth": disc.get("AdthBox", "")}
 
 
 def is_gtmedia(tuner):
     """GT Media Tuner (the HDTV Mate stick's service, or the X1 app). Not a SiliconDust device:
     it has no SiliconDust guide, and it receives ATSC 3.0 only."""
     return tuner["model"].startswith("GTMEDIA")
+
+
+def find_adth_boxes(skip=()):
+    """ADTH ATSC 3.0 boxes with their Network Tuner Function on. They don't answer HDHomeRun
+    discovery, so try port 5531 on every address of the home network (the /24 this computer
+    reaches the internet through; virtual adapters for VMs, WSL or VPNs only slow it down).
+    Returns [(address, channel count)]."""
+    import ipaddress
+    try:
+        # Which local address the internet route uses (a UDP "connect" sends nothing).
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect(("8.8.8.8", 53))
+            me = u.getsockname()[0]
+    except OSError:
+        return []
+    if not ipaddress.ip_address(me).is_private:
+        return []
+    net = ipaddress.ip_network(me + "/24", strict=False)
+    hosts = [str(h) for h in net.hosts() if str(h) != me and str(h) not in skip]
+
+    def probe(host):
+        try:
+            with socket.create_connection((host, 5531), 1.5):
+                pass
+        except OSError:
+            return None
+        try:
+            with urllib.request.urlopen(f"http://{host}:5531/tolka/api/tv-anywhere/v2/service", timeout=5) as r:
+                services = json.loads(r.read().decode("utf-8", "replace"))
+            return (host, len(services)) if isinstance(services, list) else None
+        except (OSError, ValueError):
+            return None
+
+    with ThreadPoolExecutor(max_workers=254) as pool:
+        return [r for r in pool.map(probe, hosts) if r]
 
 
 def find_tuners(net, addresses):
@@ -393,6 +454,11 @@ class Gracenote:
                      data={"emailid": user, "password": password,
                            "usertype": "0", "facebookuser": "false"})
         if not r or not r.get("token"):
+            # Gracenote answers a wrong email or password with 401; anything else means
+            # this computer couldn't get through to it (no internet, DNS, a firewall).
+            if r is None and net.last_error not in ("", "HTTP 401"):
+                sys.exit(f"Couldn't reach Gracenote ({net.last_error}). Check this computer's "
+                         "internet connection and try again.")
             sys.exit("Gracenote login failed. Check the user name and password.")
         self.token = r["token"]
         pref = ",".join(f for f, k in (("m", "isMusic"), ("p", "isPPV"), ("h", "isHD")) if r.get(k))
@@ -836,6 +902,13 @@ def main():
                     help="Gracenote (tvlistings.gracenote.com) user name, or set ONEGUIDE_USER")
     ap.add_argument("-p", "--password", default=os.environ.get("ONEGUIDE_PASSWORD"),
                     help="Gracenote password, or set ONEGUIDE_PASSWORD")
+    ap.add_argument("--login-file", metavar="FILE",
+                    help='read the Gracenote login from a JSON file, {"user": ..., "password": ...}, '
+                         "so it isn't on the command line (used by Direct Tuner Setup)")
+    ap.add_argument("--check-login", action="store_true",
+                    help="only sign in to Gracenote and check that a lineup is set, then stop")
+    ap.add_argument("--list-tuners", action="store_true",
+                    help="only list the tuners found, one per line (brand, name, address), then stop")
     ap.add_argument("-d", "--days", type=int, default=5, help="days of Gracenote listings (default 5)")
     ap.add_argument("--tuner-days", type=int, default=3,
                     help="days to ask the tuner's guide for; it stops at what SiliconDust has (default 3)")
@@ -880,10 +953,45 @@ def main():
     args = ap.parse_args()
     quiet = args.quiet
     image_width = max(0, args.image_width)
+    if args.login_file:
+        try:
+            with open(args.login_file, encoding="utf-8-sig") as f:
+                login = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Can't read the login file {args.login_file}: {e}")
+        args.user = args.user or login.get("user")
+        args.password = args.password or login.get("password")
 
     began = time.time()
     os.makedirs(args.cache, exist_ok=True)
     net = Http(max(1, min(args.retries, 20)), args.sleep)
+
+    if args.list_tuners:
+        tuners = find_tuners(net, [a.strip() for a in args.tuner.split(",") if a.strip()])
+        # One line per tuner. An ADTH box is used through GT Media Tuner's bridge: a bridged box
+        # is listed once, as the box; one nobody bridges yet is listed so setup can offer to.
+        shared = {}
+        for t in tuners:
+            if t.get("adth"):
+                shared[t["adth"]] = urllib.parse.urlparse(t["base"]).hostname or t["base"]
+                continue
+            print(f"{'GT Media' if is_gtmedia(t) else 'HDHomeRun'}\t{t['name'] or t['model']}\t{t['base']}")
+        for box, bridge in shared.items():
+            print(f"ADTH\tADTH box, shared by GT Media Tuner on {bridge}\thttp://{box}:5531")
+        for host, count in find_adth_boxes(skip=shared.keys()):
+            print(f"ADTH\tADTH box ({count} channels), not shared yet\thttp://{host}:5531")
+        return
+
+    if args.check_login:
+        if not args.user or not args.password:
+            sys.exit("Enter your Gracenote user name and password.")
+        gn = Gracenote(net, args.user, args.password, args.cache)
+        if not gn.headend or not gn.postal:
+            sys.exit("Signed in, but this Gracenote account has no TV lineup yet. At tvlistings.gracenote.com, "
+                     "set your ZIP code and choose your provider (for an antenna, the local broadcast lineup).")
+        print(f"Signed in. Lineup {gn.headend} for ZIP {gn.postal}"
+              + (f", {len(gn.favorites)} favorite channels" if gn.favorites else ", all channels (no favorites set)"))
+        return
 
     def channel_list(text):
         return {n.strip() for n in text.split(",") if n.strip()}

@@ -26,6 +26,9 @@ from datetime import datetime, timedelta, timezone
 
 VERSION = "1.3"
 GRACENOTE = "https://tvlistings.gracenote.com/"
+# Gracenote's listings answer only for affiliate IDs it knows, and it retires them now and then
+# (zap2xml's broke that way). Tried in order until one works; --affiliate puts another first.
+AFFILIATES = ["tribnyc2dl", "orbebb", "cha"]
 # tmsimg.com, the host zap2xml uses, fails certificate checks (zap2xml turns
 # them off). Kodi checks them, so it can't show those images. zpmc serves the
 # same files with a valid certificate.
@@ -447,9 +450,11 @@ def check_signal(channels, cache, min_quality, min_good, test_atsc3):
 # ---------------------------------------------------------------- gracenote
 
 class Gracenote:
-    def __init__(self, net, user, password, cache):
+    def __init__(self, net, user, password, cache, affiliates=None):
         self.net = net
         self.cache = cache
+        self.affiliates = list(affiliates or AFFILIATES)
+        self.aid = self.affiliates[0]
         r = net.json(GRACENOTE + "api/user/login",
                      data={"emailid": user, "password": password,
                            "usertype": "0", "facebookuser": "false"})
@@ -475,7 +480,34 @@ class Gracenote:
 
     def params(self):
         return {"token": self.token, "postalCode": self.postal, "countryCode": self.country,
-                "headendId": self.headend, "device": self.device, "aid": "tribnyc2dl"}
+                "headendId": self.headend, "device": self.device, "aid": self.aid}
+
+    def grid_block(self, t):
+        """One block of the listings grid. The first block also finds a working affiliate ID:
+        Gracenote refuses one it has retired (an HTTP 4xx), so the next in the list is tried."""
+        while True:
+            q = {"time": t, "timespan": GRID_HOURS, "pref": self.pref,
+                 "lineupId": f"{self.country}-{self.headend}-DEFAULT", "postalCode": self.postal,
+                 "country": self.country, "headendId": self.headend, "device": self.device,
+                 "aid": self.aid, "token": self.token, "TMSID": "",
+                 "AffiliateID": self.aid, "FromPage": "TV Grid", "ActivityID": "1",
+                 "OVDID": "", "isOverride": "true"}
+            self.net.last_error = ""
+            text = self.net.fetch(GRACENOTE + "api/grid?" + urllib.parse.urlencode(q))
+            refused = not text and self.net.last_error.startswith("HTTP 4")
+            if not refused or getattr(self, "aid_checked", False):
+                if text:
+                    self.aid_checked = True
+                return text
+            nxt = self.affiliates.index(self.aid) + 1
+            if nxt >= len(self.affiliates):
+                log(f"Gracenote refused every affiliate ID ({', '.join(self.affiliates)}). "
+                    "Find a working one (a tvlistings.gracenote.com/grid-affiliates.html?aid=... page "
+                    "that opens) and pass it with --affiliate.")
+                self.aid_checked = True
+                return text
+            log(f"Gracenote refused affiliate ID {self.aid} ({self.net.last_error}); trying {self.affiliates[nxt]}")
+            self.aid = self.affiliates[nxt]
 
     def grid(self, days, use_favorites):
         now = datetime.now().astimezone()
@@ -483,14 +515,8 @@ class Gracenote:
         t = int(block.timestamp())
         stations = {}
         for n in range(days * 24 // GRID_HOURS):
-            q = {"time": t, "timespan": GRID_HOURS, "pref": self.pref,
-                 "lineupId": f"{self.country}-{self.headend}-DEFAULT", "postalCode": self.postal,
-                 "country": self.country, "headendId": self.headend, "device": self.device,
-                 "aid": "tribnyc2dl", "token": self.token, "TMSID": "",
-                 "AffiliateID": "tribnyc2dl", "FromPage": "TV Grid", "ActivityID": "1",
-                 "OVDID": "", "isOverride": "true"}
             path = os.path.join(self.cache, f"grid-{t}.json.gz")
-            text = self.net.fetch(GRACENOTE + "api/grid?" + urllib.parse.urlencode(q))
+            text = self.grid_block(t)
             if text:
                 write_gz(path, text)
             elif os.path.exists(path):
@@ -907,6 +933,8 @@ def main():
                          "so it isn't on the command line (used by Direct Tuner Setup)")
     ap.add_argument("--check-login", action="store_true",
                     help="only sign in to Gracenote and check that a lineup is set, then stop")
+    ap.add_argument("--affiliate", default="", metavar="ID",
+                    help="a Gracenote affiliate ID to try first (built in: " + ", ".join(AFFILIATES) + ")")
     ap.add_argument("--list-tuners", action="store_true",
                     help="only list the tuners found, one per line (brand, name, address), then stop")
     ap.add_argument("-d", "--days", type=int, default=5, help="days of Gracenote listings (default 5)")
@@ -951,6 +979,8 @@ def main():
     ap.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     ap.add_argument("--version", action="version", version=f"OneGuide {VERSION}")
     args = ap.parse_args()
+    first = args.affiliate.strip()
+    affiliates = ([first] if first else []) + [a for a in AFFILIATES if a != first]
     quiet = args.quiet
     image_width = max(0, args.image_width)
     if args.login_file:
@@ -985,7 +1015,7 @@ def main():
     if args.check_login:
         if not args.user or not args.password:
             sys.exit("Enter your Gracenote user name and password.")
-        gn = Gracenote(net, args.user, args.password, args.cache)
+        gn = Gracenote(net, args.user, args.password, args.cache, affiliates)
         if not gn.headend or not gn.postal:
             sys.exit("Signed in, but this Gracenote account has no TV lineup yet. At tvlistings.gracenote.com, "
                      "set your ZIP code and choose your provider (for an antenna, the local broadcast lineup).")
@@ -1028,7 +1058,7 @@ def main():
     if not args.no_gracenote:
         if not args.user or not args.password:
             sys.exit("Give the Gracenote user name and password with -u and -p, or use --no-gracenote.")
-        gn = Gracenote(net, args.user, args.password, args.cache)
+        gn = Gracenote(net, args.user, args.password, args.cache, affiliates)
         stations = gn.grid(args.days, not args.all)
         if not hdhomeruns:
             channels = gracenote_channels(stations, tuner_channels)

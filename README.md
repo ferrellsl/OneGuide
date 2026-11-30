@@ -21,6 +21,14 @@ HDTV Converter X1 or the HDTV Mate stick, through GT Media Tuner). A GT Media tu
 find them. GT Media tuners have no SiliconDust guide, so it isn't asked for. See
 [Without an HDHomeRun](#without-an-hdhomerun).
 
+**No Gracenote account? (new in 1.3)** Give your ZIP code instead, with `--source tvtv --zip 85208`.
+OneGuide then gets the listings from [TVTV.us](https://tvtv.us), which shows Gracenote's antenna lineup
+for any US ZIP code with no sign-in. Those listings have titles, episode names, times and new/live
+flags, but no descriptions, cast or program images. With an HDHomeRun, the tuner's guide adds
+descriptions for the next day or two. With a Gracenote account, OneGuide also switches to TVTV.us by
+itself on a day Gracenote fails (a changed password, a retired affiliate link, an outage). See
+[Without a Gracenote account](#without-a-gracenote-account).
+
 ## Before you start: set up a free Gracenote account
 
 OneGuide needs a Gracenote TV listings account. The account is free, and it tells Gracenote which
@@ -103,7 +111,10 @@ On Linux, use cron, for example:
 | Option | What it does |
 |---|---|
 | `-u`, `-p` | Gracenote email address and password. Or set `ONEGUIDE_USER` and `ONEGUIDE_PASSWORD`. |
-| `-d DAYS` | Days of Gracenote listings. Default 5. |
+| `--source SOURCE` | Where listings come from: `gracenote` (needs `-u` and `-p`), `tvtv` (TVTV.us, needs a ZIP code) or `auto`: Gracenote, with TVTV.us whenever Gracenote fails. Default `auto`. |
+| `--zip ZIP` | ZIP code for TVTV.us. With a Gracenote login, it defaults to the account's ZIP code once a run has signed in. |
+| `--check-tvtv` | Check that TVTV.us has an antenna lineup for `--zip`, then stop. |
+| `-d DAYS` | Days of listings. Default 5 (TVTV.us: up to 8). |
 | `-t ADDRESSES` | Tuner addresses, separated by commas. Only needed for tuners that aren't found automatically, for example on another subnet. An address with no port tries port 80, then 5004 (GT Media Tuner's port). With `-t`, only the tuners given are used. |
 | `-o FILE` | Output file. Default `xmltv.xml`. |
 | `-D` | Add cast, crew, genres and series images. |
@@ -126,6 +137,21 @@ On Linux, use cron, for example:
 | `-S SECONDS` | Wait between requests. |
 | `-r TRIES` | Tries per request. Default 3. |
 | `-q` | No progress output. |
+
+## Without a Gracenote account
+
+```
+OneGuide.exe --source tvtv --zip 85208
+```
+
+TVTV.us shows the same antenna lineup as Gracenote's local broadcast lineup for that ZIP code, and
+the same station IDs and channel numbers, so channels are matched just as they are with Gracenote.
+It's one request per station per day, about 15 seconds for a full lineup. What's missing compared
+with Gracenote: descriptions, cast and crew, ratings, program images, favorites and `-D`. When an
+HDHomeRun's guide lists the same airing, its description is used.
+
+With `--source auto` (the default), a Gracenote run that can't sign in or gets no listings uses
+TVTV.us instead, with `--zip` or the ZIP code of the Gracenote account from an earlier run.
 
 ## How channels are matched
 

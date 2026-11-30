@@ -1,12 +1,15 @@
-"""OneGuide: one XMLTV guide from Gracenote and an HDHomeRun tuner.
+"""OneGuide: one XMLTV guide from Gracenote (or TVTV.us) and an HDHomeRun tuner.
 
 Replaces zap2xml + HDHomeRunEPG_To_XmlTv + remove_url. Channels come from the
 tuner's lineup. Each one gets its Gracenote listings when Gracenote carries the
-same station, and the tuner's guide fills whatever Gracenote leaves out.
+same station, and the tuner's guide fills whatever Gracenote leaves out. Without
+a Gracenote account, TVTV.us gives the same stations' listings for a ZIP code,
+with no descriptions or images.
 """
 
 import argparse
 import gzip
+import html
 import http.cookiejar
 import json
 import os
@@ -29,6 +32,10 @@ GRACENOTE = "https://tvlistings.gracenote.com/"
 # Gracenote's listings answer only for affiliate IDs it knows, and it retires them now and then
 # (zap2xml's broke that way). Tried in order until one works; --affiliate puts another first.
 AFFILIATES = ["tribnyc2dl", "orbebb", "cha"]
+# TVTV.us shows Gracenote's listings with no login. Its pages load them as htmx partials,
+# which answer only requests that say they come from htmx.
+TVTV = "https://tvtv.us/"
+TVTV_DAYS_MAX = 8
 # tmsimg.com, the host zap2xml uses, fails certificate checks (zap2xml turns
 # them off). Kodi checks them, so it can't show those images. zpmc serves the
 # same files with a valid certificate.
@@ -46,6 +53,11 @@ def tls_context():
         ctx.load_verify_locations(certifi.where())
     except (ImportError, OSError, ssl.SSLError):
         pass
+    # What Python sets up when it makes the context itself. TVTV.us's Cloudflare front refuses
+    # (403) a TLS hello without these, so a hand-made context has to match.
+    ctx.set_alpn_protocols(["http/1.1"])
+    if ctx.post_handshake_auth is not None:
+        ctx.post_handshake_auth = True
     return ctx
 
 
@@ -563,6 +575,122 @@ class Gracenote:
         return json.loads(text)
 
 
+class Tvtv:
+    """Listings from TVTV.us for a ZIP code's antenna lineup (Gracenote's USA-OTA<ZIP>). Station
+    IDs and channel numbers are Gracenote's, so they merge the same way; there are no
+    descriptions, ratings or program images."""
+
+    def __init__(self, net, zip_code, cache):
+        self.net = net
+        self.cache = cache
+        self.zip = zip_code
+        self.lineup_id = f"USA-OTA{zip_code}"
+
+    def fetch(self, path, cache_name=None):
+        text = self.net.fetch(TVTV + path, headers={"HX-Request": "true", "Referer": TVTV},
+                              ok_missing=True)
+        if cache_name:
+            cached = os.path.join(self.cache, cache_name)
+            if text:
+                write_gz(cached, text)
+            elif os.path.exists(cached):
+                text = read_gz(cached)
+        return text
+
+    def lineup(self):
+        """Station ID -> station, without listings yet."""
+        text = self.fetch(f"partial/lineup/{self.lineup_id}", f"tvtv-lineup-{self.zip}.html.gz") or ""
+        stations = {}
+        for m in re.finditer(r"<a\s([^>]*\bdata-ch=[^>]*)>(.*?)</a>", text, re.S):
+            a, inner = attrs(m.group(1)), m.group(2)
+            sid, num = a.get("data-id"), (a.get("data-ch") or "").lstrip("0")
+            if not sid or sid in stations:
+                continue
+            img = re.search(r"<img\s([^>]*)>", inner)
+            ia = attrs(img.group(1)) if img else {}
+            callsign = ia.get("title") or re.sub(r"^\S+\s+", "", ia.get("alt", ""))
+            logo = (ia.get("data-light") or "").rsplit("/", 1)[-1]
+            stations[sid] = {"station": sid, "number": num, "callsign": callsign,
+                             "icon": f"{ASSETS}{logo}?w=360" if logo else None, "events": {}}
+        return stations
+
+    def grid(self, days, wanted=None):
+        stations = self.lineup()
+        if not stations:
+            return {}
+        if wanted:
+            stations = {k: v for k, v in stations.items() if wanted(v)}
+        days = max(1, min(days, TVTV_DAYS_MAX))
+        day0 = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        jobs = [(st, int((day0 + timedelta(days=d)).timestamp() * 1000))
+                for st in stations.values() for d in range(days)]
+        log(f"TVTV.us: {len(stations)} stations for ZIP {self.zip}, {days} days")
+
+        def one(job):
+            st, ms = job
+            return st, self.fetch(f"partial/source/{ms}/{st['station']}",
+                                  f"tvtv-{st['station']}-{ms}.html.gz")
+
+        done = missing = 0
+        with ThreadPoolExecutor(4) as pool:
+            for st, text in pool.map(one, jobs):
+                done += 1
+                if not text:
+                    missing += 1
+                for e in tvtv_events(text or ""):
+                    st["events"][e["start"]] = e
+                if done % 100 == 0:
+                    log(f"  {done}/{len(jobs)}")
+        if missing:
+            log(f"  TVTV.us had nothing for {missing} of {len(jobs)} station-days")
+        return stations
+
+
+def attrs(text):
+    return {k: html.unescape(v) for k, v in re.findall(r'([\w-]+)="([^"]*)"', text)}
+
+
+TVTV_KINDS = {"M": "Movie", "S": "Sports", "N": "News"}
+
+
+def tvtv_events(text):
+    """The airings in one of TVTV.us's station-day partials."""
+    events = []
+    for m in re.finditer(r'<div\s+class="gridAiring([^"]*)"([^>]*)>(.*?)</div>', text, re.S):
+        a = attrs(m.group(2))
+        if not a.get("data-time", "").isdigit() or not a.get("data-runtime", "").isdigit():
+            continue
+        # A long airing repeats its title in two inner divs; the first is enough.
+        inner = re.sub(r"^<div>", "", m.group(3).strip())
+        title, _, sub = inner.partition('<span class="gridSubtitle">')
+        title = html.unescape(re.sub(r"<[^>]+>", "", title)).strip()
+        sub = html.unescape(re.sub(r"<[^>]+>", "", sub)).strip() or None
+        start = int(a["data-time"]) // 1000
+        stop = start + int(a["data-runtime"]) * 60
+        if not title or stop <= start:
+            continue
+        tms = a.get("data-id", "")
+        quals = [q.strip() for q in a.get("data-qualifiers", "").split(",")]
+        kinds = m.group(1).split()
+        e = {"start": start, "stop": stop, "title": title, "subtitle": sub, "desc": None,
+             "id": tms, "series": None, "generic": tms[:2] == "SH" and tms.endswith("0000"),
+             "year": None, "rating": None,
+             "categories": [TVTV_KINDS[k] for k in kinds if k in TVTV_KINDS],
+             "new": "New" in quals, "live": "Live" in quals,
+             "premiere": "Premiere" in quals, "finale": "Finale" in quals,
+             "cc": "CC" in quals, "source": "tvtv"}
+        # A movie's subtitle is "(year, genre)".
+        mv = re.match(r"^\((\d{4})(?:,\s*(.+))?\)$", sub or "")
+        if tms[:2] == "MV" and mv:
+            e["subtitle"], e["year"] = None, mv.group(1)
+            e["categories"] += [g.strip() for g in (mv.group(2) or "").split(",") if g.strip()]
+        if (e["new"] or e["live"]) and tms[10:14] != "0000":
+            e["aired"] = int(datetime.fromtimestamp(start).replace(tzinfo=timezone.utc)
+                             .replace(hour=0, minute=0, second=0).timestamp())
+        events.append(e)
+    return events
+
+
 def parse_utc(text):
     for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
         try:
@@ -635,7 +763,7 @@ def add_details(e, d):
 
 # ---------------------------------------------------------------- merge
 
-def merge(channels, stations, use_tuner, use_gracenote):
+def merge(channels, stations, use_tuner, use_gracenote, service="Gracenote"):
     by_station = {s["station"]: s for s in stations.values()}
     by_number = {}
     for s in stations.values():
@@ -662,7 +790,7 @@ def merge(channels, stations, use_tuner, use_gracenote):
         if c["number"] in use_tuner:
             g = None
         elif g and c["number"] not in use_gracenote and not agrees(g, c["events"]):
-            log(f"  {c['number']} {c['name']}: Gracenote's {g['number']} {g['callsign']} "
+            log(f"  {c['number']} {c['name']}: {service}'s {g['number']} {g['callsign']} "
                 "doesn't match the tuner's listings, using the tuner's (--use-gracenote to change)")
             g = None
         c["gracenote"] = g
@@ -671,6 +799,16 @@ def merge(channels, stations, use_tuner, use_gracenote):
             events = [e for e in g["events"].values() if not PLACEHOLDERS.match(e["title"])]
             c["callsign"] = g["callsign"]
             c["icon"] = c["icon"] or g["icon"]
+            # TVTV.us gives no descriptions; the tuner's guide has them for the airings it lists.
+            tuner_at = {e["start"]: e for e in c["events"]}
+            for e in events:
+                t = tuner_at.get(e["start"])
+                if e.get("desc") or not t or simple(t["title"]) != simple(e["title"]):
+                    continue
+                e["desc"] = t.get("desc")
+                for k in ("icon", "season", "episode"):
+                    if not e.get(k) and t.get(k):
+                        e[k] = t[k]
         covered = sorted((e["start"], e["stop"]) for e in events)
         added = 0
         for e in c["events"]:
@@ -933,6 +1071,13 @@ def main():
                          "so it isn't on the command line (used by Direct Tuner Setup)")
     ap.add_argument("--check-login", action="store_true",
                     help="only sign in to Gracenote and check that a lineup is set, then stop")
+    ap.add_argument("--source", choices=("auto", "gracenote", "tvtv"), default="auto",
+                    help="where listings come from: gracenote (needs a login), tvtv (TVTV.us, needs "
+                         "--zip, no descriptions) or auto: Gracenote, with TVTV.us when that fails (default)")
+    ap.add_argument("--zip", default="", metavar="ZIP",
+                    help="ZIP code for TVTV.us listings (default: the Gracenote account's, once known)")
+    ap.add_argument("--check-tvtv", action="store_true",
+                    help="check that TVTV.us has an antenna lineup for --zip, then stop")
     ap.add_argument("--affiliate", default="", metavar="ID",
                     help="a Gracenote affiliate ID to try first (built in: " + ", ".join(AFFILIATES) + ")")
     ap.add_argument("--list-tuners", action="store_true",
@@ -956,7 +1101,8 @@ def main():
                     help="width to ask Gracenote for program images, 0 for the originals (default 720)")
     ap.add_argument("-A", "--mark", default="", help='append " *" to titles: "new", "live" or "new live"')
     ap.add_argument("-a", "--all", action="store_true", help="use all Gracenote channels, not only favorites")
-    ap.add_argument("--no-gracenote", action="store_true", help="use only the tuner's guide")
+    ap.add_argument("--no-gracenote", action="store_true",
+                    help="use only the tuner's guide (no Gracenote or TVTV.us)")
     ap.add_argument("--use-tuner", default="", metavar="LIST",
                     help="channels that always use the tuner's guide, such as 35.3,44.3")
     ap.add_argument("--use-gracenote", default="", metavar="LIST",
@@ -1012,6 +1158,23 @@ def main():
             print(f"ADTH\tADTH box ({count} channels), not shared yet\thttp://{host}:5531")
         return
 
+    args.zip = args.zip.strip()
+    if args.zip and not re.fullmatch(r"\d{5}", args.zip):
+        sys.exit(f"{args.zip} isn't a ZIP code: enter the five digits.")
+    zip_file = os.path.join(args.cache, "zip.txt")
+
+    if args.check_tvtv:
+        if not args.zip:
+            sys.exit("Enter your ZIP code.")
+        st = Tvtv(net, args.zip, args.cache).lineup()
+        if not st:
+            if net.last_error and net.last_error != "HTTP 404":
+                sys.exit(f"Couldn't reach TVTV.us ({net.last_error}). Check this computer's internet "
+                         "connection and try again.")
+            sys.exit(f"TVTV.us has no antenna lineup for ZIP {args.zip}. Check the ZIP code.")
+        print(f"TVTV.us: {len(st)} antenna channels for ZIP {args.zip}")
+        return
+
     if args.check_login:
         if not args.user or not args.password:
             sys.exit("Enter your Gracenote user name and password.")
@@ -1019,6 +1182,7 @@ def main():
         if not gn.headend or not gn.postal:
             sys.exit("Signed in, but this Gracenote account has no TV lineup yet. At tvlistings.gracenote.com, "
                      "set your ZIP code and choose your provider (for an antenna, the local broadcast lineup).")
+        remember_zip(zip_file, gn.postal)
         print(f"Signed in. Lineup {gn.headend} for ZIP {gn.postal}"
               + (f", {len(gn.favorites)} favorite channels" if gn.favorites else ", all channels (no favorites set)"))
         return
@@ -1041,7 +1205,7 @@ def main():
     if not hdhomeruns:
         if args.no_gracenote:
             sys.exit("No HDHomeRun tuner found, and --no-gracenote leaves nothing to build the guide from.")
-        log("No HDHomeRun tuner found: the guide comes from Gracenote alone"
+        log("No HDHomeRun tuner found: the guide comes from the listings service alone"
             + (", with the GT Media tuner's channel numbers added" if tuners else ""))
     drop = {n for n in channels if listed(n, channel_list(args.drop))}
     if args.signal and hdhomeruns:
@@ -1055,18 +1219,54 @@ def main():
         log(f"Left out {len(drop)} channels, {len(channels)} remain")
 
     stations = {}
+    gn = None
+    service = "Gracenote"
     if not args.no_gracenote:
-        if not args.user or not args.password:
+        login = bool(args.user and args.password)
+        if args.source == "gracenote" and not login:
             sys.exit("Give the Gracenote user name and password with -u and -p, or use --no-gracenote.")
-        gn = Gracenote(net, args.user, args.password, args.cache, affiliates)
-        stations = gn.grid(args.days, not args.all)
+        if args.source != "tvtv" and login:
+            try:
+                gn = Gracenote(net, args.user, args.password, args.cache, affiliates)
+                remember_zip(zip_file, gn.postal)
+                stations = gn.grid(args.days, not args.all)
+            except SystemExit as e:
+                if args.source == "gracenote":
+                    raise
+                log(f"{e} Trying TVTV.us instead.")
+                gn = None
+            if gn and not stations and args.source == "auto":
+                log("Gracenote gave no listings. Trying TVTV.us instead.")
+                gn = None
+        if not stations and args.source != "gracenote":
+            zip_code = args.zip
+            if not zip_code and os.path.exists(zip_file):
+                with open(zip_file, encoding="utf-8") as f:
+                    zip_code = f.read().strip()
+            if not zip_code:
+                sys.exit("Give a ZIP code with --zip for TVTV.us listings, or a Gracenote login with -u and -p.")
+            if hdhomeruns:
+                # Only the stations the tuner has (ATSC 3.0 simulcasts are listed under 1.0 numbers).
+                nums = set(channels) | {atsc1_number(n) for n in channels}
+                ids = {c["station"] for c in channels.values() if c["station"]}
+
+                def wanted(st):
+                    return st["number"] in nums or st["station"] in ids
+            else:
+                wanted = None
+            service = "TVTV.us"
+            stations = Tvtv(net, zip_code, args.cache).grid(args.days, wanted)
+            if not stations:
+                log(f"TVTV.us gave no listings for ZIP {zip_code}")
+        if not stations and not hdhomeruns:
+            sys.exit("No listings, and no HDHomeRun guide to fall back on.")
         if not hdhomeruns:
             channels = gracenote_channels(stations, tuner_channels)
             drop = {n for n in channels if listed(n, channel_list(args.drop))
                     and not listed(n, channel_list(args.keep))}
             for n in drop:
                 del channels[n]
-        if args.details:
+        if args.details and gn:
             needed = {}
             for s in stations.values():
                 for e in s["events"].values():
@@ -1081,8 +1281,9 @@ def main():
                 if i % 100 == 0:
                     log(f"  {i}/{len(needed)}")
 
-    stats = merge(channels, stations, channel_list(args.use_tuner), channel_list(args.use_gracenote))
-    log(f"Channels: {stats['gracenote']} from Gracenote, {stats['both']} from Gracenote "
+    stats = merge(channels, stations, channel_list(args.use_tuner), channel_list(args.use_gracenote),
+                  service)
+    log(f"Channels: {stats['gracenote']} from {service}, {stats['both']} from {service} "
         f"plus the tuner, {stats['tuner']} from the tuner only")
 
     images = Images(net, args.image_dir, args.image_path)
@@ -1091,17 +1292,27 @@ def main():
         log(f"Images: {len(images.done) - images.failed} in {args.image_dir} "
             f"({images.fetched} new, {images.failed} couldn't be downloaded)")
     n_ch, n_prog = write_xmltv(args.output, channels, images, args.mark.lower(),
-                               "Gracenote and HDHomeRun" if hdhomeruns else "Gracenote")
+                               f"{service} and HDHomeRun" if hdhomeruns else service)
     purge(args.cache, args.days)
     log(f"Wrote {args.output}: {n_ch} channels, {n_prog} programs, "
         f"{net.requests} requests, {time.time() - began:.0f} s")
+
+
+def remember_zip(path, zip_code):
+    """Gracenote's ZIP code, for TVTV.us when Gracenote fails some later day."""
+    if zip_code and re.fullmatch(r"\d{5}", zip_code):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(zip_code)
+        except OSError:
+            pass
 
 
 def purge(cache, days):
     cutoff = time.time() - (days + 2) * 86400
     for name in os.listdir(cache):
         path = os.path.join(cache, name)
-        if name.startswith("grid-") and os.path.getmtime(path) < cutoff:
+        if name.startswith(("grid-", "tvtv-")) and os.path.getmtime(path) < cutoff:
             os.remove(path)
         elif name.startswith("series-") and os.path.getmtime(path) < time.time() - 4 * DETAILS_MAX_AGE:
             os.remove(path)

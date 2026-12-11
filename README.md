@@ -9,7 +9,7 @@ OneGuide builds one XMLTV EPG guide file from Gracenote and your tuners. It comb
 
 Each channel gets Gracenote's listings when Gracenote carries it, and the tuner's guide fills in
 the channels Gracenote doesn't. The result is one file that needs no merging. It works with Kodi
-(for example with [Direct Tuner PVR](https://github.com/ferrellsl/Direct-Tuner-PVR)), NextPVR,
+(for example with [Direct Tuner PVR](https://github.com/ferrellsl/Direct-Tuner-Suite)), NextPVR,
 Jellyfin, Plex, Channels DVR and anything else that reads XMLTV.
 
 OneGuide replaces the usual mix of zap2xml, an HDHomeRun guide grabber and a merge step.
